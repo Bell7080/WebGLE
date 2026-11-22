@@ -155,7 +155,7 @@ export function computeSkinMatrices(
  */
 const pinRadiusCache = new WeakMap<PuppetMesh["weights"], Map<string, number>>();
 
-function pinRadius(mesh: PuppetMesh, boneId: string, anchorX: number, anchorY: number): number {
+export function pinRadius(mesh: PuppetMesh, boneId: string, anchorX: number, anchorY: number): number {
   let byBone = pinRadiusCache.get(mesh.weights);
   if (!byBone) {
     byBone = new Map();
