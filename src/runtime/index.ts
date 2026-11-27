@@ -24,11 +24,12 @@ import { toUV } from "../core/mesh";
 /** 렌더러가 그림 없는 셀을 빼고 그릴 때 쓰는 판정. `PuppetCreature`와 같은 기준이다. */
 export { alphaVertexMask, visibleIndices } from "../core/mesh";
 import { AnimationPlayer, deformModesFor, evaluateAnimation } from "../core/animation";
-import { computeSkinMatrices, skinVertices } from "../core/skeleton/transform";
+import { computeSkinMatrices, skinVertices, type BoneDelta, type Mat2D } from "../core/skeleton/transform";
 import {
   applySkinTable,
   buildSkinTable,
   deformKey,
+  SKIN_PALETTE_STRIDE,
   writeSkinPalette,
   type SkinTable,
 } from "../core/skeleton/gpuSkin";
@@ -124,6 +125,10 @@ export class Puppet {
   private readonly completeListeners = new Set<(name: string) => void>();
   /** 렌더러가 실제로 그리는 정점. null이면 전부 계산한다. */
   private active: Uint8Array | null = null;
+  /** `output: false`로 건너뛴 마지막 걸음. 결과가 필요해지면 그때 같은 순서로 계산한다. */
+  private pending: PendingStep | null = null;
+  /** 애니메이션마다 고정 방식 표. `modesFor` 참고. */
+  private readonly modesCache = new Map<PuppetAnimation | null, ModesEntry>();
 
   private constructor(
     readonly project: PuppetProject,
@@ -275,6 +280,7 @@ export class Puppet {
   }
 
   stop(): void {
+    this.pending = null;
     this.player.stop();
     this.playingId = null;
     this.queued = null;
@@ -317,15 +323,57 @@ export class Puppet {
    *
    * Mesh가 없거나 멈춰 있으면 `null`이다. 그 경우 렌더러는 원본 그대로 두면 된다.
    * 돌려주는 배열은 매번 같은 것을 다시 쓴다 — 보관하려면 복사해야 한다.
+   *
+   * `output: false`면 시간·흔들림·이벤트·블렌드만 흘리고 정점은 계산하지 않고 `null`을 돌려준다.
+   * 한 프레임을 여러 번에 나눠 굴릴 때 마지막 걸음만 결과를 내면 된다. 건너뛴 걸음의 결과가
+   * 필요해지면(마지막 걸음이 `null`이었다) `flush()`가 그 걸음의 결과를 그대로 만들어 준다.
+   * 동작이 끝나는 걸음은 완료 콜백이 자세를 읽을 수 있으므로 `output: false`여도 결과를 낸다.
    */
-  update(dt: number): Float32Array | null {
+  update(dt: number, options: PuppetStepOptions = {}): Float32Array | null {
+    const frame = this.advance(dt, options, false);
+    return frame && frame.mode === "vertices" ? frame.vertices : null;
+  }
+
+  /**
+   * `update`와 같이 시간을 굴리되, 정점 대신 관절 행렬(palette)을 돌려준다. (GPU 스키닝)
+   *
+   * 재생 시각·흔들림·이벤트·완료·대기열은 `update`와 똑같이 흐른다. 다른 것은 마지막 단계뿐이라
+   * 정점 셰이더가 `table`과 `palette`로 옮긴 정점은 `update`의 결과와 같다.
+   * 한 Puppet에는 `update`와 `updateSkin` 중 하나만 쓴다. `output: false`는 `update`와 같고,
+   * 건너뛴 결과는 `flushSkin()`이 만든다.
+   */
+  updateSkin(dt: number, options: PuppetStepOptions = {}): PuppetSkinFrame | null {
+    return this.advance(dt, options, true);
+  }
+
+  /** `update(dt, { output: false })`로 건너뛴 마지막 걸음의 정점. 건너뛴 걸음이 없으면 null. */
+  flush(): Float32Array | null {
+    const frame = this.flushPending();
+    return frame && frame.mode === "vertices" ? frame.vertices : null;
+  }
+
+  /** `updateSkin(dt, { output: false })`로 건너뛴 마지막 걸음의 결과. 건너뛴 걸음이 없으면 null. */
+  flushSkin(): PuppetSkinFrame | null {
+    return this.flushPending();
+  }
+
+  /**
+   * `update`·`updateSkin`의 한 걸음.
+   *
+   * 결과를 만드는 일을 두 몫으로 나눈다 — 완료 콜백 전에 쓰는 몫(`writeBase`: 최종 행렬과 palette,
+   * 표가 없으면 정점)과 그 뒤 블렌드를 섞는 몫(`writeRest`). 예전 순서가 그랬고, 콜백 안에서 블렌드로
+   * 새 동작을 틀면 그 출발 자세가 바로 이 걸음의 palette이기 때문이다. 결과를 건너뛰는 걸음은 두 몫에
+   * 필요한 입력만 `pending`에 남겨 두고, 나중에 꼭 필요할 때 같은 순서로 그대로 계산한다.
+   */
+  private advance(dt: number, options: PuppetStepOptions, gpu: boolean): PuppetSkinFrame | null {
     const mesh = this.project.mesh;
     const current = this.player.current;
     if (!mesh || !current?.playing) return null;
 
     const { bones } = this.project;
     const animation = current.animation;
-    const deformModes = deformModesFor(bones, animation);
+    const modes = this.modesFor(animation);
+    const deformModes = modes.modes;
 
     // 1) 애니메이션만 반영한 자세
     const wasPlaying = current.playing;
@@ -334,86 +382,146 @@ export class Puppet {
     const posed = computeSkinMatrices(bones, deltas, deformModes);
     // 2) 그 움직임을 입력 삼아 늦게 따라오는 흔들림을 더한다 (기획서 29)
     this.secondary.apply(bones, deltas, posed, dt, animation.secondary ?? 1);
-    // 3) 흔들림까지 반영한 최종 자세로 정점을 옮긴다
-    const skin = computeSkinMatrices(bones, deltas, deformModes);
 
-    if (!this.buffer || this.buffer.length !== mesh.vertices.length) {
-      this.buffer = new Float32Array(mesh.vertices.length);
+    const completes = wasPlaying && !this.player.current?.playing && completedName !== null;
+    const output = options.output !== false || completes;
+    // 표를 만들 수 없는 캐릭터(한 정점에 관절이 너무 많다)는 끝까지 CPU로 계산한다.
+    const table = gpu ? this.tableFor(mesh, modes) : null;
+    const step: PendingStep = {
+      deltas,
+      deformModes,
+      table,
+      active: this.active,
+      skin: null,
+      lateVertices: false,
+      mix: null,
+    };
+
+    // 3) 흔들림까지 반영한 최종 자세로 정점(또는 행렬)을 옮긴다
+    if (output) {
+      this.pending = null;
+      this.writeBase(step);
     }
-    const result = skinVertices(mesh, skin, this.buffer, deformModes, this.active);
-    this.lastOutput = "vertices";
-
-    this.finishIfComplete(wasPlaying, completedName);
-    this.blendVertices(result, dt);
-    return result;
-  }
-
-  /**
-   * `update`와 같이 시간을 굴리되, 정점 대신 관절 행렬(palette)을 돌려준다. (GPU 스키닝)
-   *
-   * 재생 시각·흔들림·이벤트·완료·대기열은 `update`와 똑같이 흐른다. 다른 것은 마지막 단계뿐이라
-   * 정점 셰이더가 `table`과 `palette`로 옮긴 정점은 `update`의 결과와 같다.
-   * 한 Puppet에는 `update`와 `updateSkin` 중 하나만 쓴다.
-   */
-  updateSkin(dt: number): PuppetSkinFrame | null {
-    const mesh = this.project.mesh;
-    const current = this.player.current;
-    if (!mesh || !current?.playing) return null;
-
-    const { bones } = this.project;
-    const deformModes = deformModesFor(bones, current.animation);
-    const wasPlaying = current.playing;
-    const completedName = this.playingId;
-    const deltas = this.player.update(dt, bones);
-    const posed = computeSkinMatrices(bones, deltas, deformModes);
-    this.secondary.apply(bones, deltas, posed, dt, current.animation.secondary ?? 1);
-    const skin = computeSkinMatrices(bones, deltas, deformModes);
-
-    const table = skinTableFor(mesh, bones, deformModes);
-    if (!table) {
-      // 표를 만들 수 없는 캐릭터(한 정점에 관절이 너무 많다)는 끝까지 CPU로 계산한다.
-      if (!this.buffer || this.buffer.length !== mesh.vertices.length) {
-        this.buffer = new Float32Array(mesh.vertices.length);
-      }
-      const result = skinVertices(mesh, skin, this.buffer, deformModes, this.active);
-      this.lastOutput = "vertices";
-      this.finishIfComplete(wasPlaying, completedName);
-      this.blendVertices(result, dt);
-      return { mode: "vertices", vertices: result };
-    }
-
-    const palette = writeSkinPalette(bones, skin, this.palette ?? undefined);
-    this.palette = palette;
-    this.paletteTable = table;
-    this.lastOutput = "palette";
+    if (table) this.paletteTable = table;
+    this.lastOutput = table ? "palette" : "vertices";
     this.finishIfComplete(wasPlaying, completedName);
 
     const blend = this.blend;
-    if (!blend) return { mode: "palette", table, palette };
-    blend.elapsed += Math.max(0, dt);
-    const ratio = Math.min(1, blend.elapsed / blend.duration);
-    if (ratio >= 1) this.blend = null;
-    const from = blend.from;
-    if (from.kind === "palette" && from.table === table && from.data.length === palette.length) {
-      // 고정 방식이 같으면 정점 계수가 같아, 정점을 섞는 것과 행렬을 섞는 것이 같은 결과다.
-      for (let i = 0; i < palette.length; i += 1) {
-        palette[i] = from.data[i]! * (1 - ratio) + palette[i]! * ratio;
+    if (blend) {
+      blend.elapsed += Math.max(0, dt);
+      const ratio = Math.min(1, blend.elapsed / blend.duration);
+      const from = blend.from;
+      if (table && from.kind === "palette" && from.table === table && from.data.length === bones.length * SKIN_PALETTE_STRIDE) {
+        // 고정 방식이 같으면 정점 계수가 같아, 정점을 섞는 것과 행렬을 섞는 것이 같은 결과다.
+        if (ratio >= 1) this.blend = null;
+        step.mix = { target: "palette", from: from.data, ratio };
+      } else {
+        // 고정 방식이 바뀌는 블렌드는 정점 계수가 달라 행렬끼리 섞을 수 없다. 그 짧은 구간만 CPU로 섞는다.
+        if (table) {
+          if (ratio >= 1) this.blend = null;
+          step.active = this.active;
+          step.lateVertices = true;
+        }
+        const fromVertices = this.vertexSource(from);
+        blend.from = { kind: "vertices", data: fromVertices };
+        step.mix = { target: "vertices", from: fromVertices, ratio };
+        if (!table && ratio >= 1) this.blend = null;
+        // 섞은 정점을 낸 프레임이므로 다음 블렌드는 이 정점에서 출발한다.
+        this.lastOutput = "vertices";
       }
-      return { mode: "palette", table, palette };
     }
-    // 고정 방식이 바뀌는 블렌드는 정점 계수가 달라 행렬끼리 섞을 수 없다. 그 짧은 구간만 CPU로 섞는다.
+
+    if (!output) {
+      this.pending = step;
+      return null;
+    }
+    this.writeRest(step);
+    return this.frameOf(step);
+  }
+
+  /** 건너뛴 걸음이 남아 있으면 그 결과를 지금 만든다. */
+  private flushPending(): PuppetSkinFrame | null {
+    const step = this.pending;
+    if (!step) return null;
+    this.pending = null;
+    this.writeBase(step);
+    this.writeRest(step);
+    return this.frameOf(step);
+  }
+
+  private writeBase(step: PendingStep): void {
+    const mesh = this.project.mesh!;
+    const { bones } = this.project;
+    const skin = computeSkinMatrices(bones, step.deltas, step.deformModes);
+    step.skin = skin;
+    if (step.table) {
+      this.palette = writeSkinPalette(bones, skin, this.palette ?? undefined);
+      return;
+    }
     if (!this.buffer || this.buffer.length !== mesh.vertices.length) {
       this.buffer = new Float32Array(mesh.vertices.length);
     }
-    const result = skinVertices(mesh, skin, this.buffer, deformModes, this.active);
-    const fromVertices = this.vertexSource(from);
-    blend.from = { kind: "vertices", data: fromVertices };
-    for (let i = 0; i < result.length; i += 1) {
-      result[i] = (fromVertices[i] ?? result[i]!) * (1 - ratio) + result[i]! * ratio;
+    skinVertices(mesh, skin, this.buffer, step.deformModes, step.active);
+  }
+
+  private writeRest(step: PendingStep): void {
+    const mesh = this.project.mesh!;
+    if (step.lateVertices) {
+      if (!this.buffer || this.buffer.length !== mesh.vertices.length) {
+        this.buffer = new Float32Array(mesh.vertices.length);
+      }
+      skinVertices(mesh, step.skin!, this.buffer, step.deformModes, step.active);
     }
-    // 섞은 정점을 낸 프레임이므로 다음 블렌드는 이 정점에서 출발한다.
-    this.lastOutput = "vertices";
-    return { mode: "vertices", vertices: result };
+    const mix = step.mix;
+    if (!mix) return;
+    const { from, ratio } = mix;
+    if (mix.target === "palette") {
+      const palette = this.palette!;
+      for (let i = 0; i < palette.length; i += 1) {
+        palette[i] = from[i]! * (1 - ratio) + palette[i]! * ratio;
+      }
+      return;
+    }
+    const result = this.buffer!;
+    for (let i = 0; i < result.length; i += 1) {
+      result[i] = (from[i] ?? result[i]!) * (1 - ratio) + result[i]! * ratio;
+    }
+  }
+
+  private frameOf(step: PendingStep): PuppetSkinFrame {
+    if (step.table && !step.lateVertices) return { mode: "palette", table: step.table, palette: this.palette! };
+    return { mode: "vertices", vertices: this.buffer! };
+  }
+
+  /**
+   * 고정 방식 표와 그 표로 구운 정점 계수를 애니메이션마다 기억한다.
+   *
+   * 예전에는 매 걸음 `deformModesFor`가 Map을, `deformKey`가 문자열을 새로 만들었다. 값은 Bone의
+   * 고정 방식과 애니메이션 덮어쓰기에서만 나오므로, 그 둘이 그대로인 동안 같은 것을 다시 쓴다.
+   */
+  private modesFor(animation: PuppetAnimation | undefined): ModesEntry {
+    const { bones } = this.project;
+    const cached = this.modesCache.get(animation ?? null);
+    if (cached && modesEntryValid(cached, bones, animation)) return cached;
+    const entry: ModesEntry = {
+      bones,
+      ids: bones.map((bone) => bone.id),
+      deforms: bones.map((bone) => bone.deform),
+      overrides: animation?.deform,
+      modes: deformModesFor(bones, animation),
+      weights: null,
+      table: null,
+    };
+    this.modesCache.set(animation ?? null, entry);
+    return entry;
+  }
+
+  private tableFor(mesh: PuppetMesh, modes: ModesEntry): SkinTable | null {
+    if (modes.weights !== mesh.weights) {
+      modes.table = skinTableFor(mesh, this.project.bones, modes.modes);
+      modes.weights = mesh.weights;
+    }
+    return modes.table;
   }
 
   /** 지금 재생 중인 고정 방식의 정점 계수. GPU에 미리 올려 둘 때 쓴다. 만들 수 없으면 null. */
@@ -436,21 +544,10 @@ export class Puppet {
     }
   }
 
-  private blendVertices(result: Float32Array, dt: number): void {
-    const blend = this.blend;
-    if (!blend) return;
-    blend.elapsed += Math.max(0, dt);
-    const ratio = Math.min(1, blend.elapsed / blend.duration);
-    const from = this.vertexSource(blend.from);
-    blend.from = { kind: "vertices", data: from };
-    for (let i = 0; i < result.length; i += 1) {
-      result[i] = (from[i] ?? result[i]!) * (1 - ratio) + result[i]! * ratio;
-    }
-    if (ratio >= 1) this.blend = null;
-  }
-
   /** 블렌드 출발 자세를 뜬다. 마지막 결과가 행렬이면 행렬을, 정점이면 정점을 복사한다. */
   private snapshot(): BlendSource | null {
+    // 건너뛴 걸음이 있으면 그 걸음이 냈을 자세에서 출발해야 한다.
+    if (this.pending) this.flushPending();
     if (this.lastOutput === "palette" && this.palette && this.paletteTable) {
       return { kind: "palette", data: this.palette.slice(), table: this.paletteTable };
     }
@@ -477,6 +574,49 @@ export class Puppet {
     const skin = computeSkinMatrices(bones, deltas, deformModes);
     return skinVertices(mesh, skin, undefined, deformModes, this.active);
   }
+}
+
+/** `update`·`updateSkin`에 주는 걸음 옵션. */
+export interface PuppetStepOptions {
+  /** false면 이번 걸음의 결과(정점·행렬)를 계산하지 않는다. 기본 true. */
+  output?: boolean;
+}
+
+/** 결과를 내는 데 필요한 한 걸음의 입력. 건너뛴 걸음도 이것만 있으면 같은 결과를 만든다. */
+interface PendingStep {
+  deltas: Map<string, BoneDelta>;
+  deformModes: ReadonlyMap<string, DeformMode>;
+  table: SkinTable | null;
+  active: Uint8Array | null;
+  /** `writeBase`가 구한 최종 행렬. */
+  skin: Map<string, Mat2D> | null;
+  /** 행렬 표가 있는데 블렌드 때문에 정점까지 계산해야 하는 걸음. */
+  lateVertices: boolean;
+  mix: { target: "palette" | "vertices"; from: Float32Array; ratio: number } | null;
+}
+
+interface ModesEntry {
+  bones: readonly PuppetProject["bones"][number][];
+  ids: string[];
+  deforms: DeformMode[];
+  overrides: PuppetAnimation["deform"];
+  modes: Map<string, DeformMode>;
+  /** `table`을 구운 가중치 배열. 칠하기로 배열이 바뀌면 다시 굽는다. */
+  weights: PuppetMesh["weights"] | null;
+  table: SkinTable | null;
+}
+
+function modesEntryValid(
+  entry: ModesEntry,
+  bones: readonly PuppetProject["bones"][number][],
+  animation: PuppetAnimation | undefined,
+): boolean {
+  if (entry.bones !== bones || entry.ids.length !== bones.length || entry.overrides !== animation?.deform) return false;
+  for (let index = 0; index < bones.length; index += 1) {
+    const bone = bones[index]!;
+    if (entry.ids[index] !== bone.id || entry.deforms[index] !== bone.deform) return false;
+  }
+  return true;
 }
 
 /** 블렌드 출발 자세. 정점이거나, 그 자세를 만든 행렬과 정점 계수다. */

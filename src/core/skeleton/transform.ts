@@ -84,32 +84,107 @@ export function restWorldTransforms(bones: readonly PuppetBone[]): Map<string, M
 }
 
 /**
+ * 기준 자세에서만 나오는 값. 애니메이션이 아무리 흘러도 바뀌지 않으므로 한 번 구해 다시 쓴다.
+ *
+ * 매 프레임 `compose`(삼각함수)·`invert`·계층 정렬을 Bone마다 다시 하던 것을 걷어 낸다.
+ * 구하는 식과 순서는 예전과 글자 그대로 같아 결과는 비트 단위로 같다.
+ */
+interface RestBoneEntry {
+  bone: PuppetBone;
+  /** 정렬된 목록 안에서 부모의 자리. 부모가 없거나 목록에 없으면 -1. */
+  parent: number;
+  /** `parentId`는 있는데 그 부모가 기준 자세 목록에 없다 — 예전처럼 부모 행렬 없이 다룬다. */
+  restWorld: Mat2D;
+  /** 부모 기준 지역 변환 = 부모 기준 자세의 역 × 자기 기준 자세. */
+  local: Mat2D;
+  invRestWorld: Mat2D;
+}
+
+interface RestCache {
+  /** 검증용 사본. 편집기가 같은 배열의 Bone을 고치면 값이 달라져 다시 구한다. */
+  keys: { bone: PuppetBone; id: string; parentId: string | null | undefined; x: number; y: number; rotation: number; scaleX: number; scaleY: number }[];
+  sorted: RestBoneEntry[];
+}
+
+const restCaches = new WeakMap<readonly PuppetBone[], RestCache>();
+
+function restCacheFor(bones: readonly PuppetBone[]): RestCache {
+  const cached = restCaches.get(bones);
+  if (cached && restCacheValid(cached, bones)) return cached;
+
+  const rest = restWorldTransforms(bones);
+  const order = sortByHierarchy(bones);
+  const indexOf = new Map<string, number>();
+  const sorted: RestBoneEntry[] = [];
+  for (const bone of order) {
+    const restWorld = rest.get(bone.id) ?? IDENTITY;
+    const parentRest = bone.parentId ? rest.get(bone.parentId) : undefined;
+    const local = parentRest ? multiply(invert(parentRest), restWorld) : restWorld;
+    // 예전 식은 부모의 "이번 프레임 월드"를 Map에서 찾았다. 정렬이 부모를 먼저 두므로 그 자리는
+    // 이미 채워져 있고, 순환 방어로 부모가 뒤에 오면 그때는 아직 없어 undefined였다 — 같게 둔다.
+    const parent = bone.parentId !== undefined && bone.parentId !== null && bone.parentId !== ""
+      ? indexOf.get(bone.parentId) ?? -1
+      : -1;
+    indexOf.set(bone.id, sorted.length);
+    sorted.push({ bone, parent, restWorld, local, invRestWorld: invert(restWorld) });
+  }
+  const fresh: RestCache = {
+    keys: bones.map((bone) => ({
+      bone,
+      id: bone.id,
+      parentId: bone.parentId,
+      x: bone.x,
+      y: bone.y,
+      rotation: bone.rotation,
+      scaleX: bone.scaleX,
+      scaleY: bone.scaleY,
+    })),
+    sorted,
+  };
+  restCaches.set(bones, fresh);
+  return fresh;
+}
+
+function restCacheValid(cache: RestCache, bones: readonly PuppetBone[]): boolean {
+  if (cache.keys.length !== bones.length) return false;
+  for (let index = 0; index < bones.length; index += 1) {
+    const key = cache.keys[index]!;
+    const bone = bones[index]!;
+    if (
+      key.bone !== bone || key.id !== bone.id || key.parentId !== bone.parentId ||
+      key.x !== bone.x || key.y !== bone.y || key.rotation !== bone.rotation ||
+      key.scaleX !== bone.scaleX || key.scaleY !== bone.scaleY
+    ) return false;
+  }
+  return true;
+}
+
+/**
  * Bone마다 "기준 자세 → 현재 자세" 변환(스킨 행렬)을 만든다.
  * 부모가 움직이면 자식도 따라간다. (기획서 13)
  */
 export function computeSkinMatrices(
   bones: readonly PuppetBone[],
   deltas: ReadonlyMap<string, BoneDelta>,
-  deformModes: ReadonlyMap<string, DeformMode> = new Map(),
+  deformModes: ReadonlyMap<string, DeformMode> = EMPTY_DEFORM_MODES,
 ): Map<string, Mat2D> {
-  const rest = restWorldTransforms(bones);
-  const world = new Map<string, Mat2D>();
+  const { sorted } = restCacheFor(bones);
+  const world: (Mat2D | undefined)[] = new Array(sorted.length);
   const skin = new Map<string, Mat2D>();
 
-  for (const bone of sortByHierarchy(bones)) {
-    const restWorld = rest.get(bone.id) ?? IDENTITY;
-    const parentRest = bone.parentId ? rest.get(bone.parentId) : undefined;
-    const parentWorld = bone.parentId ? world.get(bone.parentId) : undefined;
-
-    // 부모 기준 지역 변환 = 부모 기준 자세의 역 × 자기 기준 자세
-    const local = parentRest ? multiply(invert(parentRest), restWorld) : restWorld;
+  for (let index = 0; index < sorted.length; index += 1) {
+    const entry = sorted[index]!;
+    const bone = entry.bone;
+    const restWorld = entry.restWorld;
+    const parentWorld = entry.parent >= 0 ? world[entry.parent] : undefined;
+    const local = entry.local;
 
     // 애니메이션별 덮어쓰기가 있으면 저장된 공용값보다 우선한다. 정점 혼합에서만 덮어쓰기를
     // 사용하면 고정 관절 자체는 부모를 따라가므로, 발 그림과 관절점의 결과가 서로 어긋난다.
     const deform = deformModes.get(bone.id) ?? bone.deform;
     // 완전 고정은 위치와 선형 변형을 모두 버려 원래 모양과 자리를 그대로 유지한다.
     if (deform === "fixed") {
-      world.set(bone.id, restWorld);
+      world[index] = restWorld;
       skin.set(bone.id, IDENTITY);
       continue;
     }
@@ -131,23 +206,25 @@ export function computeSkinMatrices(
       };
       // 정점 단계에서 가중치와 기준점 거리에 따라 고정 보정을 감쇠할 수 있도록
       // 보정 전 행렬도 함께 둔다. 저장 포맷에는 들어가지 않는 계산 중 메타데이터다.
-      const pinnedSkin = multiply(boneWorld, invert(restWorld));
+      const pinnedSkin = multiply(boneWorld, entry.invRestWorld);
       pinnedSkin.pin = {
         anchorX: restWorld.tx,
         anchorY: restWorld.ty,
-        normal: multiply(normalWorld, invert(restWorld)),
+        normal: multiply(normalWorld, entry.invRestWorld),
       };
-      world.set(bone.id, boneWorld);
+      world[index] = boneWorld;
       skin.set(bone.id, pinnedSkin);
       continue;
     }
 
-    world.set(bone.id, boneWorld);
-    skin.set(bone.id, multiply(boneWorld, invert(restWorld)));
+    world[index] = boneWorld;
+    skin.set(bone.id, multiply(boneWorld, entry.invRestWorld));
   }
 
   return skin;
 }
+
+const EMPTY_DEFORM_MODES: ReadonlyMap<string, DeformMode> = new Map();
 
 /**
  * 위치 고정 반경 캐시. 가중치 배열이 바뀌면(칠하기 등) 새 배열이 되므로 저절로 다시 센다.
